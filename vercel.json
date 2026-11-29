@@ -1,12 +1,9 @@
 {
   "version": 2,
-  "functions": {
-    "api/upload.js": { "maxDuration": 60 }
-  },
   "rewrites": [
     {
-      "source": "/uploads/:path*",
-      "destination": "/api/serve?path=uploads/:path*"
+      "source": "/:folder/:file",
+      "destination": "/api/serve?path=:folder/:file"
     }
   ]
 }
