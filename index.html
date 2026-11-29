@@ -938,49 +938,41 @@
     previewArea.style.display = 'none';
     fileInput.value = '';
   }
-  var CHUNK_B64 = 4194304;
-  var MAX_CHUNKS = 16;
-  function postUpload(obj) {
-    return fetch('/api/upload', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
-  }
-  function fakeRes(status, msg) {
-    return { ok: false, status: status, statusText: 'Error', text: function() { return Promise.resolve(JSON.stringify({ error: msg })); } };
-  }
-  function sendFile(b64, type, name, resize, quality, f) {
-    var folder = f.type.indexOf('image/') === 0 ? 'image' : f.type.indexOf('video/') === 0 ? 'video' : 'uploads';
-    var expiry = document.getElementById('expiryOpt').value;
-    if (b64.length <= CHUNK_B64) {
-      return postUpload({ file: b64, name: name, type: type, resize: resize, quality: quality, expiry: expiry, folder: folder });
+  function directUpload(blob, fileType, name, expiry, folder, onProgress) {
+    function post(obj) {
+      return fetch('/api/upload', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) })
+        .then(function(r) { return r.text().then(function(t) {
+          var j = null; try { j = JSON.parse(t); } catch(e) {}
+          return { ok: r.ok, status: r.status, parsed: j };
+        }); });
     }
-    var total = Math.ceil(b64.length / CHUNK_B64);
-    if (total > MAX_CHUNKS) return Promise.resolve(fakeRes(413, 'ไฟล์ใหญ่เกิน ' + (MAX_CHUNKS * 3) + ' MB'));
-    var id = '';
-    var al = 'abcdefghijklmnopqrstuvwxyz0123456789';
-    for (var k = 0; k < 24; k++) id += al.charAt(Math.floor(Math.random() * al.length));
-    var paths = [];
-    function cleanup() {
-      var i = 0;
-      (function next() {
-        if (i >= paths.length) return;
-        fetch('/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: paths[i++] }) })
-          .then(next, next);
-      })();
-    }
-    function sendChunk(i) {
-      if (i >= total) {
-        return postUpload({ action: 'finish', id: id, total: total, name: name, type: type, expiry: expiry, folder: folder })
-          .then(function(r) { cleanup(); return r; }, function(e) { cleanup(); throw e; });
-      }
-      return postUpload({ action: 'chunk', id: id, index: i, file: b64.substr(i * CHUNK_B64, CHUNK_B64) })
-        .then(function(r) {
-          if (!r.ok) { cleanup(); return r; }
-          return r.json().then(function(j) {
-            if (j && j.path) paths.push(j.path);
-            return sendChunk(i + 1);
-          });
-        }, function(e) { cleanup(); throw e; });
-    }
-    return sendChunk(0);
+    return post({ action: 'sign', name: name, type: fileType, expiry: expiry, folder: folder })
+      .then(function(s) {
+        if (!s.ok || !s.parsed || !s.parsed.success) return s;
+        return new Promise(function(resolve) {
+          var fd = new FormData();
+          fd.append('cacheControl', '31536000');
+          fd.append('', new Blob([blob], { type: fileType || 'application/octet-stream' }), name);
+          var xhr = new XMLHttpRequest();
+          xhr.open('PUT', s.parsed.uploadUrl);
+          xhr.setRequestHeader('x-upsert', 'true');
+          xhr.upload.onprogress = function(e) {
+            if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total * 100);
+          };
+          xhr.onload = function() {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              post({ action: 'finish', path: s.parsed.path, name: name, type: fileType, expiry: expiry }).then(resolve);
+              return;
+            }
+            var m = '';
+            try { m = JSON.parse(xhr.responseText).message || ''; } catch(e) {}
+            if (xhr.status === 413) m = 'ไฟล์ใหญ่เกินที่ Supabase อนุญาต (ดู Storage > Settings > Upload file size limit)';
+            resolve({ ok: false, status: xhr.status, parsed: { error: m || ('Supabase ' + xhr.status) } });
+          };
+          xhr.onerror = function() { resolve({ ok: false, status: 0, parsed: { error: 'เชื่อมต่อ Supabase ไม่ได้' } }); };
+          xhr.send(fd);
+        });
+      });
   }
   function startUpload() {
     if (!selectedFiles.length) {
@@ -1022,85 +1014,68 @@
       showProgress(0, 'กำลังเตรียมไฟล์ ' + (idx+1) + '/' + total + '...');
       var isImage = capturedFile.type.indexOf('image/') === 0 && capturedFile.type !== 'image/gif';
 
-      function doUpload(dataUrl, overrideType) {
-        var base64Data = dataUrl.split(',')[1];
-        var fileType = overrideType || capturedFile.type;
-        showProgress(20, 'กำลังอัพโหลดไฟล์ ' + (idx+1) + '/' + total + '...');
-        var prog = 20;
-        var progTimer = setInterval(function() {
-          prog = Math.min(prog + Math.random() * 12, 85);
-          showProgress(prog, 'กำลังอัพโหลดสู่เซิฟเวอร์ ' + (idx+1) + '/' + total + '...');
-        }, 400);
-        sendFile(base64Data, fileType, capturedFile.name, resizeVal, qualityVal, capturedFile)
-          .then(function(res) {
-            clearInterval(progTimer);
-            var s = res.status; var st = res.statusText;
-            return res.text().then(function(raw) { return { status:s, statusText:st, raw:raw, ok:res.ok }; });
-          })
-          .then(function(r) {
-            var parsed = null;
-            try { parsed = JSON.parse(r.raw); } catch(e) {}
-            capturedFile._uploading = false;
-            if (!r.ok || !parsed || !parsed.success) {
-              failCount++;
-              capturedFile._status = 'fail';
-              capturedFile._statusMsg = 'ล้มเหลว: ' + ((parsed && parsed.error) ? parsed.error : ('HTTP ' + r.status));
-              renderFileList();
-              uploadOne(idx + 1);
-              return;
-            }
-            showProgress(100, 'ไฟล์ ' + (idx+1) + '/' + total + ' สำเร็จ!');
-            doneCount++;
-            capturedFile._status = 'done';
-            capturedFile._statusMsg = 'สำเร็จ ✓';
-            lastUrl = parsed.url || '';
-            resultUrl.value = lastUrl;
-            resultCard.style.display = 'block';
-            addHistory({ name:capturedFile.name, size:capturedFile.size, url:parsed.url, path:parsed.path||'', type:capturedFile.type, ts:Date.now(), expires_at:parsed.expires_at||null });
-            renderFileList();
-            setTimeout(function() { uploadOne(idx + 1); }, 300);
-          })
-          .catch(function(err) {
-            clearInterval(progTimer);
-            capturedFile._uploading = false;
-            failCount++;
-            capturedFile._status = 'fail';
-            capturedFile._statusMsg = 'เชื่อมต่อไม่ได้';
-            renderFileList();
-            uploadOne(idx + 1);
-          });
-      }
-      var reader = new FileReader();
-      reader.onload = function(ev) {
-        var originalDataUrl = ev.target.result;
-        if (isImage && (resizeVal || qualityVal)) {
-          showProgress(5, 'กำลังปรับขนาดรูป...');
-          var img = new Image();
-          img.onload = function() {
-            var canvas = document.createElement('canvas');
-            var maxW   = resizeVal ? parseInt(resizeVal, 10) : img.width;
-            var ratio  = Math.min(maxW / img.width, 1);
-            canvas.width  = Math.round(img.width  * ratio);
-            canvas.height = Math.round(img.height * ratio);
-            canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-            var q = qualityVal ? (parseInt(qualityVal, 10) / 100) : 0.92;
-            doUpload(canvas.toDataURL('image/jpeg', q), 'image/jpeg');
-          };
-          img.onerror = function() { doUpload(originalDataUrl); };
-          img.src = originalDataUrl;
-        } else {
-          doUpload(originalDataUrl);
+      var expiryVal = document.getElementById('expiryOpt').value;
+      var folderVal = capturedFile.type.indexOf('image/') === 0 ? 'image' : capturedFile.type.indexOf('video/') === 0 ? 'video' : 'uploads';
+
+      function handleResult(r) {
+        var parsed = r.parsed;
+        capturedFile._uploading = false;
+        if (!r.ok || !parsed || !parsed.success) {
+          failCount++;
+          capturedFile._status = 'fail';
+          capturedFile._statusMsg = 'ล้มเหลว: ' + ((parsed && parsed.error) ? parsed.error : ('HTTP ' + r.status));
+          renderFileList();
+          uploadOne(idx + 1);
+          return;
         }
-      };
-      reader.onerror = function() {
+        showProgress(100, 'ไฟล์ ' + (idx+1) + '/' + total + ' สำเร็จ!');
+        doneCount++;
+        capturedFile._status = 'done';
+        capturedFile._statusMsg = 'สำเร็จ ✓';
+        lastUrl = parsed.url || '';
+        resultUrl.value = lastUrl;
+        resultCard.style.display = 'block';
+        addHistory({ name:capturedFile.name, size:capturedFile.size, url:parsed.url, path:parsed.path||'', type:capturedFile.type, ts:Date.now(), expires_at:parsed.expires_at||null });
+        renderFileList();
+        setTimeout(function() { uploadOne(idx + 1); }, 300);
+      }
+      function handleError(err) {
         capturedFile._uploading = false;
         failCount++;
         capturedFile._status = 'fail';
-        capturedFile._statusMsg = 'อ่านไฟล์ไม่ได้';
+        capturedFile._statusMsg = 'เชื่อมต่อไม่ได้';
         renderFileList();
         uploadOne(idx + 1);
-      };
-      reader.readAsDataURL(capturedFile);
+      }
+      function doUpload(blob, fileType) {
+        showProgress(5, 'กำลังอัพโหลดไฟล์ ' + (idx+1) + '/' + total + '...');
+        directUpload(blob, fileType, capturedFile.name, expiryVal, folderVal, function(pct) {
+          showProgress(5 + pct * 0.9, 'กำลังอัพโหลด ' + (idx+1) + '/' + total + ' (' + Math.round(pct) + '%)');
+        }).then(handleResult, handleError);
+      }
+
+      if (isImage && (resizeVal || qualityVal)) {
+        showProgress(3, 'กำลังปรับขนาดรูป...');
+        var resizeUrl = URL.createObjectURL(capturedFile);
+        var img = new Image();
+        img.onload = function() {
+          var canvas = document.createElement('canvas');
+          var maxW   = resizeVal ? parseInt(resizeVal, 10) : img.width;
+          var ratio  = Math.min(maxW / img.width, 1);
+          canvas.width  = Math.round(img.width  * ratio);
+          canvas.height = Math.round(img.height * ratio);
+          canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+          var q = qualityVal ? (parseInt(qualityVal, 10) / 100) : 0.92;
+          canvas.toBlob(function(b) {
+            URL.revokeObjectURL(resizeUrl);
+            if (b) doUpload(b, 'image/jpeg'); else doUpload(capturedFile, capturedFile.type);
+          }, 'image/jpeg', q);
+        };
+        img.onerror = function() { URL.revokeObjectURL(resizeUrl); doUpload(capturedFile, capturedFile.type); };
+        img.src = resizeUrl;
+      } else {
+        doUpload(capturedFile, capturedFile.type);
+      }
     }
     uploadOne(0);
   }
