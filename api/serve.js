@@ -23,6 +23,15 @@ module.exports = async function handler(req, res) {
       var fileRes = await fetch(publicUrl);
       if (!fileRes.ok) { res.status(404).send('Not found'); return; }
       var fileName0 = filePath.split('/').pop();
+      // Vercel ตอบกลับได้ไม่เกิน ~4.5MB → ไฟล์ใหญ่ให้ redirect ไปโหลดจาก Supabase ตรงๆ
+      var len0 = parseInt(fileRes.headers.get('content-length') || '0', 10);
+      if (len0 > 4000000) {
+        try { fileRes.body.cancel(); } catch(_) {}
+        var target = publicUrl + (forceDl ? '?download=' + encodeURIComponent(fileName0) : '');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.redirect(302, target);
+        return;
+      }
       res.setHeader('Content-Type', fileRes.headers.get('content-type') || 'application/octet-stream');
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       if (forceDl) res.setHeader('Content-Disposition', 'attachment; filename="' + fileName0.replace(/"/g,'') + '"');
@@ -57,7 +66,7 @@ module.exports = async function handler(req, res) {
     mediaHtml = '<img src="' + escAttr(publicUrl) + '" alt="' + escAttr(fileName) + '">';
   } else if (isVideo) {
     mediaHtml = '<video src="' + escAttr(publicUrl) + '" controls playsinline autoplay muted loop></video>';
-  } else if (isText) {
+  } else if (isText && (!sizeHeader || parseInt(sizeHeader, 10) <= 2000000)) {
     var textRes = await fetch(publicUrl);
     var textContent = await textRes.text();
     var textHtml = '<!DOCTYPE html><html><head><meta charset="UTF-8">'
